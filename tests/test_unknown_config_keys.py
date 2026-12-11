@@ -72,6 +72,7 @@ class TestAzureUnknownConfigKeyFalsePositive:
             "deployment_name": "gpt-5-4-prod",
             "deployment_type": "PAYG",
             "default_deployment": "gpt-5.4",
+            "deployment_mapping": {"gpt-6.3-astra": "production-astra"},
             "chat_enabled": False,
             "decisions": {"enabled": False},
         }
@@ -142,6 +143,7 @@ class TestAzureUnknownConfigKeyFalsePositive:
                 "deployment_type",
                 "default_deployment",
                 "deployments",
+                "deployment_mapping",
                 "model_filters",
             }
         )

@@ -114,7 +114,49 @@ mapping replaces it, `{}` is unfiltered, `include: []` includes none, and exclud
 wins. Globs are case-insensitive and OS-independent; returned names are unchanged.
 `hide_dated` only hides a YYYY-MM-DD suffix when its undated alias is selected.
 Zero ModelInfo limits mean unknown; no capability is inferred from a deployment
-name. Explicit inference selections and authentication remain unchanged.
+name. With `deployment_mapping`, explicitly mapped deployment values also supply
+the default configured listing, and mapped model defaults list their deployment
+name, not the public model ID. An explicit `deployments` list still takes priority.
+Explicit inference selections and authentication remain unchanged.
+
+### GPT-6.3 Astra compatibility
+
+Install the corresponding GPT-6.3 update of `provider-openai` alongside this
+adapter. Its shared exact-model policy supplies request validation and token
+limits: 1,050,000 total context, 922,000 maximum input and 128,000 maximum output
+tokens. Fixed reasoning efforts are `low`, `medium`, `high`, `xhigh` and `max`;
+Pro mode and Ultrafast are unsupported. The existing long-context opt-in and
+safety margin still apply. These are
+[public OpenAI model facts](https://developers.openai.com/api/docs/models/gpt-6.3-astra.md),
+**not proof of Azure availability, account access, deployment capacity, Azure
+limits or Azure price parity**.
+
+If your account actually provides a compatible deployment, keep its exact name.
+For a custom alias, explicitly declare the underlying model:
+
+```yaml
+providers:
+  - module: provider-azure-openai
+    config:
+      default_model: production-astra
+      deployment_mapping:
+        gpt-6.3-astra: production-astra
+      reasoning_effort: high
+```
+
+This mapping is a user assertion about an existing deployment, not discovery or
+provisioning. Ordinary Responses requests use the shared model policy locally
+but send `production-astra` to Azure, including continuations. Budget validation
+uses the shared model limits without changing that wire identity. No alias is
+guessed by spelling. Public setup listings continue to
+report unknown capabilities/limits; the installed shared policy governs local
+request planning. A separately configured priority/fast tier is passed through,
+not enabled automatically; Azure must support it for that deployment.
+
+There is no verified Azure GPT-6.3 rate in this provider. Cost remains `None`,
+including for cached/priority requests and PTU; public OpenAI prices are not
+substituted. Existing defaults and credentials are unchanged. Offline mock tests
+establish adapter compatibility, not a live Azure deployment.
 
 ### GPT-6.2 Astra and Sol
 
@@ -282,13 +324,10 @@ api_key = "your-api-key-here"                    # Option 1: API Key
 # Optional: API version (defaults to 2024-10-01-preview)
 api_version = "2024-10-01-preview"
 
-# Optional: Map model names to Azure deployment names
-[providers.config.deployment_mapping]
-"gpt-5.4" = "my-gpt5-deployment"
-"gpt-5.4-mini" = "my-gpt5-mini-deployment"
-"gpt-5-mini" = "my-mini-deployment"
+# Optional: Explicit model policy -> Azure deployment name (ordinary Responses)
+deployment_mapping = { "gpt-5.4" = "my-gpt5-deployment", "gpt-5-mini" = "my-mini-deployment" }
 
-# Optional: Default deployment when no mapping matches
+# Optional: Legacy default selection, used only if default_model/deployment_name are absent
 default_deployment = "my-default-deployment"
 
 # Optional: Default model for requests
@@ -332,28 +371,38 @@ providers:
 
 ## Deployment Name Mapping
 
-Azure OpenAI uses deployment names instead of model names. This module provides flexible mapping:
+Azure OpenAI uses deployment names instead of public model names. Optional
+`deployment_mapping` maps an underlying model ID to its exact deployment name.
+It is used by ordinary Responses request assembly and input-budget validation;
+it does not establish Azure support for other optional OpenAI operations.
 
 ### Resolution Order
 
-1. **Explicit Mapping**: Check `deployment_mapping` for the requested model
-2. **Default Deployment**: Use `default_deployment` if configured
-3. **Pass-through**: Use the model name as-is (assumes it's a deployment name)
+1. **Selection**: An explicit request selection wins; otherwise use
+   `default_model`, `deployment_name`, `default_deployment`, then `gpt-5.4`.
+2. **Explicit Mapping**: A selected mapping key uses that model's shared policy
+   and sends the mapped deployment. Selecting the mapped deployment directly
+   uses the same policy without changing the deployment name.
+3. **Pass-through**: An unmapped selection is sent unchanged. A default never
+   redirects an explicitly selected, unmapped deployment.
+
+Mapping keys/values must be nonblank strings. Shared aliases and mapping chains
+are rejected as ambiguous. Mappings are snapshotted at construction and do not
+modify the shared OpenAI registry or establish Azure pricing.
 
 ### Example Scenarios
 
 ```toml
-[providers.config.deployment_mapping]
-"gpt-5.4" = "production-gpt5"
-"gpt-5-mini" = "fast-mini"
-
+[providers.config]
 default_deployment = "fallback-deployment"
+deployment_mapping = { "gpt-5.4" = "production-gpt5", "gpt-5-mini" = "fast-mini" }
 ```
 
 - Request for "gpt-5.4" → Uses "production-gpt5"
 - Request for "gpt-5-mini" → Uses "fast-mini"
-- Request for "claude-opus-4-1" → Uses "fallback-deployment" (not in mapping)
-- Request for "my-custom-deploy" → Uses "my-custom-deploy" (if no default set)
+- Request for "production-gpt5" → Uses "production-gpt5" with GPT-5.4 local policy
+- Request for "my-custom-deploy" → Uses "my-custom-deploy", even with a default set
+- No request/default_model/deployment_name → Uses "fallback-deployment"
 
 ## Authentication Options
 
