@@ -369,3 +369,73 @@ async def test_gpt63_mock_transport_preserves_deployment_and_unknown_cost(select
         assert not any(cost is not None for cost in costs)
     finally:
         await p.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployment", ["production-astra", "o3-mini"])
+@pytest.mark.parametrize("select_alias", [False, True])
+@pytest.mark.parametrize("retry_truncated", [False, True])
+async def test_truncated_function_call_recovery_uses_mapped_model_cap(
+    deployment, select_alias, retry_truncated
+):
+    """A deployment's spelling cannot lower its explicitly declared model cap."""
+    from amplifier_module_provider_openai._response_handling import FunctionCallTruncationError
+
+    calls = []
+    p = make({
+        "deployment_mapping": {"gpt-6.3-astra": deployment},
+        "use_streaming": False,
+        "max_retries": 0,
+    })
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        assert body["model"] == deployment
+        assert body["max_output_tokens"] == (100_000 if len(calls) == 1 else 128_000)
+        assert request.url.path == "/openai/v1/responses"
+        incomplete = len(calls) == 1 or retry_truncated
+        return httpx.Response(200, json={
+            "id": f"r{len(calls)}", "object": "response", "created_at": 0,
+            "status": "incomplete" if incomplete else "completed",
+            "incomplete_details": {"reason": "max_output_tokens"} if incomplete else None,
+            "model": "gpt-6.3-astra",
+            "output": [{
+                "type": "function_call",
+                "id": "fc_discard" if incomplete else "fc_complete",
+                "call_id": "call_discard" if incomplete else "call_complete",
+                "name": "lookup",
+                "arguments": '{"query":' if incomplete else '{"query":"safe"}',
+                "status": "incomplete" if incomplete else "completed",
+            }],
+            "usage": {"input_tokens": 100, "output_tokens": 1, "total_tokens": 101},
+        })
+
+    p._azure_client = openai.AsyncOpenAI(
+        api_key="test-key", base_url="https://azure.invalid/openai/v1/",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    request = ChatRequest(
+        model=deployment if select_alias else "gpt-6.3-astra",
+        messages=[Message(role="user", content="test")],
+        max_output_tokens=100_000,
+    )
+    try:
+        if retry_truncated:
+            # A correct canonical ceiling must not become unbounded retries or
+            # surface either attempt's truncated arguments as executable.
+            with pytest.raises(FunctionCallTruncationError, match="raised-budget retry"):
+                await p.complete(request)
+        else:
+            response = await p.complete(request)
+            assert len(response.tool_calls) == 1
+            assert response.tool_calls[0].id == "call_complete"
+            assert response.tool_calls[0].arguments == {"query": "safe"}
+            assert response.usage.cost_usd is None
+        assert len(calls) == 2
+        # Retry the original input, never carry truncated executable arguments.
+        assert calls[1]["input"] == calls[0]["input"]
+        assert request.max_output_tokens == 100_000
+    finally:
+        await p.close()
