@@ -2,11 +2,13 @@
 
 Verification date: 2026-05-06
 Source: https://azure.microsoft.com/pricing/details/cognitive-services/openai-service/
-Rates: PAYG (pay-as-you-go) — same as OpenAI.com rates.
+Rates: recorded PAYG (pay-as-you-go) entries only, not a price-parity guarantee.
 
 Only model IDs referenced in the Azure OpenAI provider source are included.
 Azure model IDs often lack date stamps.
 Unknown models return None — DO NOT default to $0.00.
+GPT-6.3 Astra has no verified Azure rate here. Public OpenAI prices, including
+priority/fast and cache-write rates, must not be used as Azure prices.
 
 Usage
 -----
@@ -23,7 +25,7 @@ Usage
 
 Notes
 -----
-- No cache write cost for Azure OpenAI PAYG (same as OpenAI.com).
+- Recorded entries have no separate cache-write rate; do not extrapolate to new models.
 - cached_tokens subtraction happens INSIDE compute_cost to prevent call-site double-charging.
 - PTU short-circuit happens at the call site (_convert_to_chat_response), not here.
 """

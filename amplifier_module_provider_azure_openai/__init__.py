@@ -10,6 +10,7 @@ __all__ = ["mount", "AzureOpenAIProvider"]
 __amplifier_module_type__ = "provider"
 
 import asyncio
+import copy
 import logging
 import os
 from collections.abc import Awaitable
@@ -81,6 +82,7 @@ _AZURE_EXTRA_CONFIG_KEYS: frozenset[str] = frozenset(
         "deployment_type",
         "default_deployment",
         "deployments",
+        "deployment_mapping",
         "model_filters",
     }
 )
@@ -374,6 +376,19 @@ class _ConfiguredDeploymentListing:
 
     def _init_deployment_listing(self, config: dict[str, Any] | None) -> None:
         listing_config = config or {}
+        mapping = listing_config.get("deployment_mapping", {})
+        if not isinstance(mapping, Mapping) or any(
+            not isinstance(value, str) or not value.strip()
+            for pair in mapping.items() for value in pair
+        ):
+            raise ValueError("deployment_mapping must map nonblank model IDs to deployment names")
+        self._deployment_mapping = dict(mapping)
+        self._deployment_models = {deployment: model for model, deployment in mapping.items()}
+        if len(self._deployment_models) != len(mapping) or any(
+            deployment in mapping and deployment != model
+            for model, deployment in mapping.items()
+        ):
+            raise ValueError("deployment_mapping must be unambiguous (no shared aliases or chains)")
         self._deployment_filters = ModelFilters.parse(listing_config.get("model_filters", {}))
         configured = listing_config.get("deployments")
         if "deployments" in listing_config:
@@ -392,7 +407,11 @@ class _ConfiguredDeploymentListing:
             ]
             if any(not isinstance(name, str) or not name.strip() for name in names):
                 raise ValueError("configured deployment names must be nonblank strings")
-            self._deployment_names = tuple(names) if names else None
+            self._deployment_names = (
+                tuple(self._deployment_mapping.get(name, name) for name in names)
+                + tuple(self._deployment_mapping.values())
+                if names or self._deployment_mapping else None
+            )
 
     def get_model_list_info(self) -> dict[str, Any]:
         """Configured names are not an account deployment enumeration."""
@@ -516,11 +535,74 @@ def _create_azure_provider(
                     base_url,
                 )
 
+        def _policy_model(self, model: str) -> str:
+            """An explicit mapping, never the spelling of a customer alias, is evidence."""
+            return self._deployment_models.get(model, model)
+
+        def _policy_params(self, params: dict[str, Any]) -> dict[str, Any]:
+            # Only model identities change; don't recopy potentially huge inputs.
+            planned = dict(params)
+            if "model" in planned:
+                planned["model"] = self._policy_model(planned["model"])
+            if isinstance(planned.get("extra_body"), dict):
+                planned["extra_body"] = dict(planned["extra_body"])
+                if "model" in planned["extra_body"]:
+                    planned["extra_body"]["model"] = self._policy_model(planned["extra_body"]["model"])
+            return planned
+
+        def _resolve_request_model(self, request, override=None):
+            return self._policy_model(super()._resolve_request_model(request, override))
+
+        def _assemble_initial_responses_params(self, request, **kwargs):
+            if not self._deployment_mapping:
+                return super()._assemble_initial_responses_params(request, **kwargs)
+            # Plan against the real model policy in an isolated copy. Do not
+            # mutate the configured default, caller request, or shared registry.
+            planner = copy.copy(self)
+            planner.extra_request_params = self._policy_params(self.extra_request_params)
+            effective = planner._resolve_request_model(request, kwargs.get("model"))
+            effective = planner.extra_request_params.get("model", effective)
+            body = planner.extra_request_params.get("extra_body")
+            if isinstance(body, dict):
+                effective = body.get("model", effective)
+            params, state, records = base_class._assemble_initial_responses_params(
+                planner, request, **{**kwargs, "model": effective}
+            )
+            # The SDK sees only customer deployment identities, including its
+            # last-wins extra_body overlay. No canonical model ID leaks to Azure.
+            params["model"] = self._deployment_mapping.get(params["model"], params["model"])
+            body = params.get("extra_body")
+            if isinstance(body, dict) and "model" in body:
+                body["model"] = self._deployment_mapping.get(body["model"], body["model"])
+            return params, state, records
+
+        def _prepare_gpt_6_params(self, params: dict[str, Any]) -> None:
+            if not self._deployment_mapping:
+                return super()._prepare_gpt_6_params(params)
+            # Continuations also pass this seam. Reuse the parent's exact-model
+            # validation without rewriting either deployment identity.
+            planned = self._policy_params(params)
+            super()._prepare_gpt_6_params(planned)
+            if "model" in params:
+                planned["model"] = params["model"]
+            if isinstance(params.get("extra_body"), dict) and "model" in params["extra_body"]:
+                planned.setdefault("extra_body", {})["model"] = params["extra_body"]["model"]
+            params.clear()
+            params.update(planned)
+
+        def _budget_input_limit(self, params: dict[str, Any]) -> int:
+            if not self._deployment_mapping:
+                return super()._budget_input_limit(params)
+            planned = self._policy_params(params)
+            if isinstance(planned.get("extra_body"), dict) and "model" in planned["extra_body"]:
+                planned = {**planned, "model": planned["extra_body"]["model"]}
+            return super()._budget_input_limit(planned)
+
         def _tool_output_cache_breakpoints_supported(self, model: str) -> bool:
             # PTU-M does not support explicit breakpoints. Deployment aliases
             # cannot establish an underlying model's capabilities by name.
             from amplifier_module_provider_openai import _supports_tool_output_cache_breakpoints
-            return self.config.get("deployment_type") != "PTU" and _supports_tool_output_cache_breakpoints(model)
+            return self.config.get("deployment_type") != "PTU" and _supports_tool_output_cache_breakpoints(self._policy_model(model))
 
         @property
         def client(self) -> AsyncOpenAI:

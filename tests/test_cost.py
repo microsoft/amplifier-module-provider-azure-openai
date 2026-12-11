@@ -111,6 +111,7 @@ def test_gpt_55_pricing():
         "gpt-5.4-pro",
         "o3-deep-research",
         "gpt-5-mini",
+        "gpt-6.3-astra",
     ],
 )
 def test_unlisted_azure_models_return_none(model):
